@@ -11,3 +11,5 @@ openai
 PyJWT
 cryptography
 prometheus-fastapi-instrumentator
+
+# CI workflow update

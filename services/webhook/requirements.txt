@@ -8,3 +8,5 @@ alembic
 celery
 redis
 prometheus-fastapi-instrumentator
+
+# CI workflow update
