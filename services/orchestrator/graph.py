@@ -2,7 +2,7 @@
 import json
 import os
 import re
-from typing import TypedDict, Callable
+from typing import Callable, TypedDict
 
 from openai import OpenAI
 from langgraph.graph import END, StateGraph
@@ -29,62 +29,175 @@ MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5-coder:3b")
 # AGENT PROMPTS
 # --------------------------------------------------
 
+COMMON_RULES = (
+    "You are reviewing a git diff, not a complete source repository. "
+    "Only report a defect that is directly supported by changed code. "
+    "Never assume unchanged code, imports, functions, or definitions "
+    "are missing. Never report undefined symbols based only on a diff. "
+    "Never report a variable as unused because it appears only once "
+    "in the diff. Do not invent issues. "
+    "Report only an actual added or modified line. "
+    "The line number must be the new-file line number shown in the diff. "
+    "Use the exact file path from the diff. "
+    "If uncertain, return an empty JSON array. "
+    "Return only a JSON array. Each item must contain "
+    "file, line, severity, and message."
+)
+
 PROMPTS = {
     "static_analysis": (
         "You are a precise static analysis reviewer. "
-        "Review the supplied git diff for genuine complexity, "
-        "unused variables, and poor naming issues. "
-        "Only report issues supported by the available code. "
-        "A variable used in a return statement, expression, "
-        "assignment, or function call is not unused. "
-        "Never report a variable as unused merely because it "
-        "appears only once in the diff. "
-        "Do not report imports, functions, classes, or variables "
-        "as unused when complete file context is unavailable. "
-        "Do not invent findings. "
-        "If uncertain, return no finding. "
-        "Use exact file paths and changed line numbers. "
-        "Return only a JSON array. Each item must contain: "
-        "file, line, severity, message."
+        + COMMON_RULES
+        + " Focus on genuine logic errors, excessive complexity, "
+        "and clearly problematic naming. "
+        "Do not report unused imports, functions, classes, or variables "
+        "without complete file context."
     ),
 
     "security": (
-        "You are a careful application security reviewer. "
-        "Review the supplied git diff for genuine security "
-        "vulnerabilities, including SQL injection, command "
-        "injection, authentication flaws, authorization flaws, "
-        "and exposed credentials. "
-        "Treat direct concatenation of user-controlled input "
-        "into SQL as a SQL injection vulnerability. "
-        "Do not classify ordinary configuration values, "
-        "model names, localhost URLs, or placeholder API keys "
-        "as leaked secrets. "
-        "The value 'ollama' is a placeholder API key, not a secret. "
-        "Only report actual credentials when there is evidence "
-        "they are real. "
-        "Do not invent vulnerabilities. "
-        "Use exact file paths and changed line numbers. "
-        "Return only a JSON array. Each item must contain: "
-        "file, line, severity, message."
+        "You are an application security reviewer. "
+        + COMMON_RULES
+        + " Look for SQL injection, command injection, authentication "
+        "and authorization flaws, unsafe deserialization, and exposed "
+        "real credentials. "
+        "Direct concatenation of user-controlled input into SQL is "
+        "a security vulnerability. "
+        "Do not classify localhost URLs, model names, placeholder "
+        "API keys, or the value 'ollama' as leaked credentials. "
+        "Do not report a vulnerability without identifying the "
+        "relevant changed code and realistic attack scenario."
     ),
 
     "architecture": (
         "You are a careful software architecture reviewer. "
-        "Review the supplied git diff for genuine separation "
-        "of concerns problems, missing error handling, and "
-        "improper dependency usage. "
-        "Do not report names as undefined merely because their "
-        "definitions are outside the supplied diff. "
-        "Do not report missing error handling without identifying "
-        "a realistic failure scenario. "
-        "Do not invent dependencies or missing definitions. "
-        "Avoid duplicate findings describing the same issue. "
-        "If uncertain, return no finding. "
-        "Use exact file paths and changed line numbers. "
-        "Return only a JSON array. Each item must contain: "
-        "file, line, severity, message."
+        + COMMON_RULES
+        + " Focus on genuine separation-of-concerns problems, "
+        "realistic missing error handling, and improper dependency "
+        "usage. "
+        "Do not report missing imports, undefined names, or missing "
+        "definitions when full-file context is unavailable. "
+        "Do not report generic suggestions as defects."
     ),
 }
+
+
+# --------------------------------------------------
+# DIFF PARSER
+# --------------------------------------------------
+
+def extract_changed_lines(diff: str) -> dict:
+    """
+    Extract added or modified lines and their new-file line numbers.
+    Deleted lines are excluded.
+    """
+
+    changed = {}
+    current_file = None
+    new_line = 0
+
+    for raw_line in diff.splitlines():
+
+        if raw_line.startswith("+++ b/"):
+            current_file = raw_line[6:]
+            changed.setdefault(current_file, {})
+            continue
+
+        if raw_line.startswith("+++"):
+            continue
+
+        if raw_line.startswith("---"):
+            continue
+
+        if raw_line.startswith("@@"):
+            match = re.search(
+                r"\+(\d+)(?:,(\d+))?",
+                raw_line,
+            )
+
+            if match:
+                new_line = int(match.group(1))
+
+            continue
+
+        if raw_line.startswith("\\"):
+            continue
+
+        if raw_line.startswith("+"):
+            if current_file:
+                changed.setdefault(current_file, {})[
+                    new_line
+                ] = raw_line[1:]
+
+            new_line += 1
+
+        elif raw_line.startswith("-"):
+            continue
+
+        elif raw_line.startswith(" "):
+            new_line += 1
+
+    return changed
+
+
+# --------------------------------------------------
+# FINDING VALIDATION
+# --------------------------------------------------
+
+def normalize_file_path(path: str) -> str:
+    return path.replace("\\", "/").strip().removeprefix("./")
+
+
+def validate_findings(
+    findings: list,
+    changed_lines: dict,
+) -> list:
+    """
+    Accept findings only when their file and line point to
+    an actual added or modified line in the diff.
+    """
+
+    validated = []
+
+    normalized_files = {
+        normalize_file_path(path): lines
+        for path, lines in changed_lines.items()
+    }
+
+    for finding in findings:
+
+        file_path = finding.get("file")
+        line_number = finding.get("line")
+
+        if not isinstance(file_path, str):
+            continue
+
+        if not isinstance(line_number, int):
+            continue
+
+        file_path = normalize_file_path(file_path)
+
+        file_lines = normalized_files.get(file_path)
+
+        if file_lines is None:
+            continue
+
+        if line_number not in file_lines:
+            continue
+
+        message = finding.get("message", "").strip()
+
+        if not message:
+            continue
+
+        validated.append({
+            "file": file_path,
+            "line": line_number,
+            "severity": finding.get("severity", "info"),
+            "message": message,
+            "agent": finding.get("agent", "unknown"),
+        })
+
+    return validated
 
 
 # --------------------------------------------------
@@ -92,22 +205,32 @@ PROMPTS = {
 # --------------------------------------------------
 
 def merge_findings(existing: list, incoming: list) -> list:
+    """
+    Deduplicate findings across agents.
+    """
 
     merged = []
     seen = set()
 
     for finding in (existing or []) + (incoming or []):
 
-        key = (
-            finding.get("file"),
-            finding.get("line"),
-            finding.get("agent"),
+        message = re.sub(
+            r"\s+",
+            " ",
             finding.get("message", "").strip().lower(),
         )
 
-        if key not in seen:
-            seen.add(key)
-            merged.append(finding)
+        key = (
+            normalize_file_path(finding.get("file", "")),
+            finding.get("line"),
+            message,
+        )
+
+        if key in seen:
+            continue
+
+        seen.add(key)
+        merged.append(finding)
 
     return merged
 
@@ -135,14 +258,10 @@ def parse_json_response(raw: str) -> list:
     try:
         result = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise ValueError(
-            "AI returned invalid JSON"
-        ) from exc
+        raise ValueError("AI returned invalid JSON") from exc
 
     if not isinstance(result, list):
-        raise ValueError(
-            "AI response must be a JSON array"
-        )
+        raise ValueError("AI response must be a JSON array")
 
     validated = []
 
@@ -156,7 +275,7 @@ def parse_json_response(raw: str) -> list:
         ).lower()
 
         message = item.get("message")
-        file = item.get("file")
+        file_path = item.get("file")
         line = item.get("line")
 
         if severity not in ("info", "warning", "error"):
@@ -165,29 +284,35 @@ def parse_json_response(raw: str) -> list:
         if not isinstance(message, str) or not message.strip():
             continue
 
-        if not isinstance(file, str) or not file.strip():
+        if not isinstance(file_path, str) or not file_path.strip():
             continue
 
         try:
-            line = int(line) if line is not None else None
+            line = int(line)
         except (ValueError, TypeError):
-            line = None
+            continue
 
-        if line is not None and line < 1:
-            line = None
+        if line < 1:
+            continue
 
         # Ignore the known Ollama placeholder-key false positive.
+        lower_message = message.lower()
+
         if (
-            "ollama" in message.lower()
+            "ollama" in lower_message
             and any(
-                word in message.lower()
-                for word in ("hardcoded secret", "api key", "credential")
+                word in lower_message
+                for word in (
+                    "hardcoded secret",
+                    "api key",
+                    "credential",
+                )
             )
         ):
             continue
 
         validated.append({
-            "file": file.strip(),
+            "file": file_path.strip(),
             "line": line,
             "severity": severity,
             "message": message.strip(),
@@ -202,74 +327,55 @@ def parse_json_response(raw: str) -> list:
 
 def detect_sql_injection(diff: str) -> list:
     """
-    Detect certain SQL queries constructed using string
-    concatenation on added Python lines in a unified diff.
-
-    This is a targeted heuristic, not a complete security scanner.
+    Detect simple SQL string concatenation patterns on added
+    Python lines. This is a targeted heuristic, not a full
+    taint-analysis engine.
     """
 
     findings = []
+    changed_lines = extract_changed_lines(diff)
 
-    current_file = None
-    new_line = 0
-
-    sql_pattern = re.compile(
-        r"\b(SELECT|INSERT|UPDATE|DELETE)\b",
+    sql_literal = re.compile(
+        r"""["'][^"']*\b(SELECT|INSERT|UPDATE|DELETE)\b[^"']*["']""",
         re.IGNORECASE,
     )
 
-    concat_pattern = re.compile(
-        r"""["']\s*\+\s*[A-Za-z_]\w*"""
+    concatenation = re.compile(
+        r"""(?:\+\s*[A-Za-z_]\w*|[A-Za-z_]\w*\s*\+)"""
     )
 
-    for line in diff.splitlines():
+    execution_call = re.compile(
+        r"\b(?:execute|executemany)\s*\(",
+        re.IGNORECASE,
+    )
 
-        if line.startswith("+++ b/"):
-            current_file = line[6:]
+    for file_path, lines in changed_lines.items():
+
+        if not file_path.endswith((".py", ".pyw")):
             continue
 
-        if line.startswith("@@"):
+        for line_number, code in lines.items():
 
-            match = re.search(
-                r"\+(\d+)(?:,\d+)?",
-                line,
-            )
+            if not sql_literal.search(code):
+                continue
 
-            if match:
-                new_line = int(match.group(1))
+            if not concatenation.search(code):
+                continue
 
-            continue
+            if not execution_call.search(code):
+                continue
 
-        if line.startswith("+") and not line.startswith("+++"):
-
-            code = line[1:]
-
-            if (
-                current_file
-                and current_file.endswith((".py", ".pyw"))
-                and sql_pattern.search(code)
-                and concat_pattern.search(code)
-            ):
-
-                findings.append({
-                    "file": current_file,
-                    "line": new_line,
-                    "severity": "error",
-                    "message": (
-                        "Potential SQL injection: SQL query is "
-                        "constructed using string concatenation. "
-                        "Use parameterized queries instead."
-                    ),
-                    "agent": "security",
-                })
-
-            new_line += 1
-
-        elif line.startswith("-") and not line.startswith("---"):
-            continue
-
-        elif line.startswith(" "):
-            new_line += 1
+            findings.append({
+                "file": file_path,
+                "line": line_number,
+                "severity": "error",
+                "message": (
+                    "Potential SQL injection: SQL statement appears "
+                    "to use string concatenation before execution. "
+                    "Use parameterized SQL queries instead."
+                ),
+                "agent": "security",
+            })
 
     return findings
 
@@ -295,6 +401,9 @@ def make_node(
 
     def node(state: GraphState) -> dict:
 
+        diff = state["diff"]
+        changed_lines = extract_changed_lines(diff)
+
         prompt = (
             get_prompt(state)
             if callable(get_prompt)
@@ -311,10 +420,12 @@ def make_node(
                 {
                     "role": "user",
                     "content": (
-                        "Analyze this git diff carefully. "
-                        "Do not assume unchanged code is absent. "
+                        "Analyze the following unified git diff. "
+                        "Only report issues on added or modified lines. "
+                        "Use the exact new-file line numbers. "
+                        "Do not infer missing code from the diff. "
                         "Return only valid JSON.\n\n"
-                        + state["diff"]
+                        + diff
                     ),
                 },
             ],
@@ -328,16 +439,20 @@ def make_node(
         findings = []
 
         for item in items:
-
             finding = item.copy()
             finding["agent"] = agent_name
             findings.append(finding)
 
-        # Add deterministic SQL injection findings.
-        if agent_name == "security":
+        # Apply strict changed-file and changed-line validation.
+        findings = validate_findings(
+            findings,
+            changed_lines,
+        )
 
+        # Add deterministic security findings.
+        if agent_name == "security":
             findings.extend(
-                detect_sql_injection(state["diff"])
+                detect_sql_injection(diff)
             )
 
         return {
@@ -364,20 +479,17 @@ def _style_prompt(state: GraphState) -> str:
 
     return (
         "You are a careful Python and software code style reviewer. "
-        "Review the supplied git diff for meaningful formatting, "
-        "readability, naming, and consistency problems. "
+        + COMMON_RULES
+        + " Focus on meaningful readability, naming, formatting, "
+        "and consistency problems. "
         "Do not report subjective preferences as errors. "
         "Do not report missing docstrings unless they materially "
-        "affect maintainability or violate a clear project convention. "
-        "Do not recommend f-strings for SQL queries containing "
-        "user-controlled values. Parameterized SQL queries are safer. "
+        "affect maintainability or violate a known project convention. "
+        "Never recommend f-strings or string concatenation for SQL "
+        "queries containing user-controlled values. "
+        "Parameterized SQL is safer. "
         "SQL injection is a security issue, not a style issue. "
-        "Avoid duplicate findings. "
-        "Use exact file paths and changed line numbers. "
-        "If no meaningful issue exists, return an empty array. "
-        f"Common team patterns:\n{patterns_str}\n"
-        "Return only a JSON array. Each item must contain: "
-        "file, line, severity, message."
+        f"\nCommon team patterns:\n{patterns_str}"
     )
 
 
