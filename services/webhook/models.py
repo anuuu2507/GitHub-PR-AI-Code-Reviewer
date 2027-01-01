@@ -1,11 +1,18 @@
 
 import uuid
-from sqlalchemy import BigInteger, Column, Integer, Text, UniqueConstraint
+
+from sqlalchemy import (
+    BigInteger,
+    Column,
+    Integer,
+    Text,
+    UniqueConstraint,
+    TIMESTAMP,
+)
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.sql import func
-from sqlalchemy import TIMESTAMP
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Base = declarative_base()
 
@@ -34,6 +41,6 @@ class PullRequest(Base):
 class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://user:password@postgres:5432/codereviewer"
     redis_url: str = "redis://redis:6379/0"
+    github_webhook_secret: str = ""
 
-    class Config:
-        env_file = ".env"
+    model_config = SettingsConfigDict(env_file=".env")

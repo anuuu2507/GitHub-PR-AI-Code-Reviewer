@@ -41,8 +41,6 @@ services:
       dockerfile: services/gateway/Dockerfile
     ports:
       - "18000:8000"
-    environment:
-      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET}
     depends_on:
       db-migrate:
         condition: service_completed_successfully
@@ -56,6 +54,7 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       REDIS_URL: redis://redis:6379/0
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET}
     depends_on:
       db-migrate:
         condition: service_completed_successfully

@@ -1,4 +1,7 @@
 
+import hashlib
+import hmac
+
 from fastapi import FastAPI, HTTPException, Request
 from prometheus_fastapi_instrumentator import Instrumentator
 from sqlalchemy import select, update
@@ -29,6 +32,21 @@ async def health():
     return {"status": "ok"}
 
 
+def verify_github_signature(payload: bytes, signature: str) -> bool:
+    secret = settings.github_webhook_secret
+
+    if not secret or not signature:
+        return False
+
+    expected_signature = "sha256=" + hmac.new(
+        secret.encode("utf-8"),
+        payload,
+        hashlib.sha256,
+    ).hexdigest()
+
+    return hmac.compare_digest(expected_signature, signature)
+
+
 async def set_pr_status(pr_id, status: str):
     async with AsyncSessionLocal() as session:
         await session.execute(
@@ -41,6 +59,18 @@ async def set_pr_status(pr_id, status: str):
 
 @app.post("/events", status_code=202)
 async def receive_event(request: Request):
+
+    raw_body = await request.body()
+
+    signature = request.headers.get(
+        "X-Hub-Signature-256", ""
+    )
+
+    if not verify_github_signature(raw_body, signature):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid webhook signature",
+        )
 
     try:
         body = await request.json()
@@ -63,7 +93,6 @@ async def receive_event(request: Request):
             detail="Missing repository name or PR number",
         )
 
-    # Handle merged pull requests.
     if action == "closed" and pull_request.get("merged"):
 
         async with AsyncSessionLocal() as session:
@@ -120,7 +149,6 @@ async def receive_event(request: Request):
 
         return {"status": "accepted"}
 
-    # Ignore unsupported webhook actions.
     if action not in (
         "opened",
         "reopened",
@@ -140,7 +168,6 @@ async def receive_event(request: Request):
             detail="Missing head SHA or installation ID",
         )
 
-    # Insert PR safely and detect duplicate deliveries.
     async with AsyncSessionLocal() as session:
 
         stmt = (
@@ -167,7 +194,6 @@ async def receive_event(request: Request):
         pr_id = result.scalar_one_or_none()
 
         if pr_id is None:
-            # Retry only if the earlier queue operation failed.
             result = await session.execute(
                 select(PullRequest).where(
                     PullRequest.repo_full_name == repo_full_name,
@@ -193,7 +219,6 @@ async def receive_event(request: Request):
 
         pr_id = str(pr_id)
 
-    # Queue analysis after the database commit.
     try:
         analyze_pr.apply_async(
             args=[
