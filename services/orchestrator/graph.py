@@ -1,22 +1,42 @@
 
 import json
 import re
+import os
 from typing import Annotated, TypedDict
 
-from langfuse.openai import OpenAI
+from openai import OpenAI
 from langgraph.constants import Send
 from langgraph.graph import END, StateGraph
 
 
-client = OpenAI(timeout=60, max_retries=2)
+client = OpenAI(
+    base_url=os.getenv(
+        "OLLAMA_BASE_URL",
+        "http://host.docker.internal:11434/v1"
+    ),
+    api_key="ollama",
+    timeout=120,
+    max_retries=2,
+)
+
+MODEL = "qwen2.5-coder:3b"
+
 
 PROMPTS = {
     "static_analysis": (
-        "You are a static analysis tool. Review this git diff for "
-        "code complexity issues, unused variables, and poor naming. "
-        "Return only a JSON array. Each item must have keys: "
-        "file, line, severity (info/warning/error), message."
-    ),
+    "You are a careful static analysis tool. Review this git diff "
+    "for code complexity issues, genuinely unused variables, "
+    "and poor naming. "
+    "Before reporting an unused variable, check every occurrence "
+    "of that variable in the complete available function or code. "
+    "A variable is NOT unused if it is referenced in an expression, "
+    "function call, return statement, or other executable code. "
+    "Never report a variable as unused merely because it is used "
+    "only once. If the diff does not provide enough context, do not "
+    "report the issue. Avoid speculative findings. "
+    "Return only a JSON array. Each item must have keys: "
+    "file, line, severity (info/warning/error), message."
+),
     "security": (
         "You are a security scanner. Review this git diff for OWASP "
         "Top 10 vulnerabilities, hardcoded secrets, and SQL injection "
@@ -124,11 +144,12 @@ def make_node(agent_name: str, get_prompt):
         )
 
         response = client.chat.completions.create(
-            model="gpt-4o-mini",
+            model=MODEL,
             messages=[
                 {"role": "system", "content": prompt},
                 {"role": "user", "content": state["diff"]},
             ],
+            temperature=0.1,
         )
 
         raw = response.choices[0].message.content or ""
