@@ -33,7 +33,8 @@ def analyze_pr(
     head_sha: str,
     installation_id: int,
 ):
-    with httpx.Client(timeout=120) as client:
+    # Allow sufficient time for local Ollama analysis.
+    with httpx.Client(timeout=600) as client:
         response = client.post(
             "http://orchestrator:8002/analyze",
             json={
