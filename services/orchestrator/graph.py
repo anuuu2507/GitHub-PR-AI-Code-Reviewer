@@ -366,6 +366,7 @@ def split_diff_into_chunks(
 
                 if (
                     len(prefix)
+                    + len(hunk_header)
                     + len("".join(segment))
                     > max_chars
                 ):
@@ -709,7 +710,6 @@ def make_node(
     def node(state: GraphState) -> dict:
 
         diff = state["diff"]
-
         changed_lines = extract_changed_lines(diff)
 
         prompt = (
@@ -737,6 +737,10 @@ def make_node(
 
         all_findings = []
 
+        # Supporting context is capped separately.
+        # The primary chunk always remains within MAX_DIFF_CHARS.
+        context_limit = min(3000, MAX_DIFF_CHARS // 3)
+
         for chunk_index, review_diff in enumerate(
             diff_chunks,
             start=1,
@@ -747,6 +751,58 @@ def make_node(
                 f"{chunk_index}/{len(diff_chunks)} "
                 f"({len(review_diff)} characters)",
                 flush=True,
+            )
+
+            # Gather limited context from other chunks.
+            # This helps reduce false positives caused by
+            # symbols appearing undefined in isolated chunks.
+            context_parts = []
+            context_chars = 0
+
+            for other_index, other_chunk in enumerate(
+                diff_chunks,
+                start=1,
+            ):
+
+                if other_index == chunk_index:
+                    continue
+
+                if context_chars >= context_limit:
+                    break
+
+                remaining = context_limit - context_chars
+
+                context_piece = other_chunk[:remaining]
+
+                if context_piece:
+                    context_parts.append(
+                        f"\n--- Supporting context from chunk "
+                        f"{other_index} ---\n"
+                        f"{context_piece}"
+                    )
+
+                    context_chars += len(context_piece)
+
+            supporting_context = "".join(context_parts)
+
+            user_content = (
+                "Review the following unified git diff.\n\n"
+                "IMPORTANT RULES:\n"
+                "1. Report only genuine defects on added or modified lines "
+                "in the PRIMARY DIFF.\n"
+                "2. Use exact new-file line numbers.\n"
+                "3. Supporting context is provided only to understand "
+                "relationships between code sections.\n"
+                "4. Never report a finding against supporting context.\n"
+                "5. Do not claim that a function, variable, class, or "
+                "method is undefined or unused merely because its "
+                "definition or usage is absent from the primary chunk.\n"
+                "6. If evidence is insufficient, do not report the issue.\n"
+                "7. Return the required JSON object only.\n\n"
+                "=== PRIMARY DIFF ===\n"
+                f"{review_diff}\n\n"
+                "=== SUPPORTING CONTEXT ===\n"
+                f"{supporting_context if supporting_context else 'None'}"
             )
 
             items = None
@@ -764,14 +820,7 @@ def make_node(
                             },
                             {
                                 "role": "user",
-                                "content": (
-                                    "Review the following unified git diff. "
-                                    "Only report genuine defects on added "
-                                    "or modified lines. Use exact new-file "
-                                    "line numbers. Return the required "
-                                    "JSON object only.\n\n"
-                                    + review_diff
-                                ),
+                                "content": user_content,
                             },
                         ],
                         temperature=0,
@@ -852,6 +901,7 @@ def make_node(
         }
 
     return node
+
 
 
 # ==================================================
