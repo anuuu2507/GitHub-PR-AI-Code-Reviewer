@@ -25,7 +25,7 @@ client = OpenAI(
 MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5-coder:3b")
 
 MAX_DIFF_CHARS = int(
-    os.getenv("OLLAMA_MAX_DIFF_CHARS", "9000")
+    os.getenv("OLLAMA_MAX_DIFF_CHARS", "2500")
 )
 
 
@@ -739,7 +739,7 @@ def make_node(
 
         # Supporting context is capped separately.
         # The primary chunk always remains within MAX_DIFF_CHARS.
-        context_limit = min(3000, MAX_DIFF_CHARS // 3)
+        context_limit = min(500, MAX_DIFF_CHARS // 5)
 
         for chunk_index, review_diff in enumerate(
             diff_chunks,
