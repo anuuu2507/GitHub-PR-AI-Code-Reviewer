@@ -8,9 +8,9 @@ from openai import OpenAI
 from langgraph.graph import END, StateGraph
 
 
-# --------------------------------------------------
+# ==================================================
 # OLLAMA CONFIGURATION
-# --------------------------------------------------
+# ==================================================
 
 client = OpenAI(
     base_url=os.getenv(
@@ -24,71 +24,106 @@ client = OpenAI(
 
 MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5-coder:3b")
 
-
-# --------------------------------------------------
-# AGENT PROMPTS
-# --------------------------------------------------
-
-COMMON_RULES = (
-    "You are reviewing a git diff, not a complete source repository. "
-    "Only report a defect that is directly supported by changed code. "
-    "Never assume unchanged code, imports, functions, or definitions "
-    "are missing. Never report undefined symbols based only on a diff. "
-    "Never report a variable as unused because it appears only once "
-    "in the diff. Do not invent issues. "
-    "Report only an actual added or modified line. "
-    "The line number must be the new-file line number shown in the diff. "
-    "Use the exact file path from the diff. "
-    "If uncertain, return an empty JSON array. "
-    "Return only a JSON array. Each item must contain "
-    "file, line, severity, and message."
+MAX_DIFF_CHARS = int(
+    os.getenv("OLLAMA_MAX_DIFF_CHARS", "9000")
 )
+
+
+# ==================================================
+# COMMON REVIEW RULES
+# ==================================================
+
+COMMON_RULES = """
+You are reviewing a unified Git diff.
+
+STRICT RULES:
+1. Report only genuine defects supported by changed code.
+2. Only report issues on added or modified lines.
+3. Never assume unchanged code, imports or definitions are missing.
+4. Never invent vulnerabilities or defects.
+5. Use exact file paths from the diff.
+6. Use new-file line numbers from the diff.
+7. If uncertain, do not report the issue.
+8. Return a JSON object with this exact structure:
+
+{
+  "findings": [
+    {
+      "file": "path/to/file.py",
+      "line": 10,
+      "severity": "error",
+      "message": "Clear explanation of the defect"
+    }
+  ]
+}
+
+If no genuine issues exist, return:
+{"findings": []}
+
+Do not include markdown or explanations outside JSON.
+"""
+
 
 PROMPTS = {
     "static_analysis": (
         "You are a precise static analysis reviewer. "
         + COMMON_RULES
-        + " Focus on genuine logic errors, excessive complexity, "
-        "and clearly problematic naming. "
-        "Do not report unused imports, functions, classes, or variables "
-        "without complete file context."
+        + """
+Focus on:
+- Logic errors
+- Incorrect conditions
+- Incorrect calculations
+- Potential runtime errors
+- Clearly problematic complexity
+
+Do not report unused imports or variables without full-file context.
+"""
     ),
 
     "security": (
         "You are an application security reviewer. "
         + COMMON_RULES
-        + " Look for SQL injection, command injection, authentication "
-        "and authorization flaws, unsafe deserialization, and exposed "
-        "real credentials. "
-        "Direct concatenation of user-controlled input into SQL is "
-        "a security vulnerability. "
-        "Do not classify localhost URLs, model names, placeholder "
-        "API keys, or the value 'ollama' as leaked credentials. "
-        "Do not report a vulnerability without identifying the "
-        "relevant changed code and realistic attack scenario."
+        + """
+Focus on:
+- SQL injection
+- Command injection
+- Authentication flaws
+- Authorization flaws
+- Unsafe deserialization
+- Exposed real credentials
+- Insecure handling of user input
+
+Do not classify localhost URLs, model names, placeholder API keys,
+or the value 'ollama' as leaked credentials.
+
+Identify a realistic attack scenario before reporting a vulnerability.
+"""
     ),
 
     "architecture": (
         "You are a careful software architecture reviewer. "
         + COMMON_RULES
-        + " Focus on genuine separation-of-concerns problems, "
-        "realistic missing error handling, and improper dependency "
-        "usage. "
-        "Do not report missing imports, undefined names, or missing "
-        "definitions when full-file context is unavailable. "
-        "Do not report generic suggestions as defects."
+        + """
+Focus on:
+- Separation of concerns
+- Dependency misuse
+- Incorrect service boundaries
+- Missing error handling when it creates a real defect
+- Reliability and maintainability problems
+
+Do not report generic improvement suggestions as defects.
+"""
     ),
 }
 
 
-# --------------------------------------------------
+# ==================================================
 # DIFF PARSER
-# --------------------------------------------------
+# ==================================================
 
 def extract_changed_lines(diff: str) -> dict:
     """
-    Extract added or modified lines and their new-file line numbers.
-    Deleted lines are excluded.
+    Extract added lines and their new-file line numbers.
     """
 
     changed = {}
@@ -102,10 +137,7 @@ def extract_changed_lines(diff: str) -> dict:
             changed.setdefault(current_file, {})
             continue
 
-        if raw_line.startswith("+++"):
-            continue
-
-        if raw_line.startswith("---"):
+        if raw_line.startswith(("+++", "---")):
             continue
 
         if raw_line.startswith("@@"):
@@ -139,22 +171,383 @@ def extract_changed_lines(diff: str) -> dict:
     return changed
 
 
-# --------------------------------------------------
-# FINDING VALIDATION
-# --------------------------------------------------
+# ==================================================
+# FILE PATH NORMALIZATION
+# ==================================================
 
 def normalize_file_path(path: str) -> str:
-    return path.replace("\\", "/").strip().removeprefix("./")
 
+    return (
+        path.replace("\\", "/")
+        .strip()
+        .removeprefix("./")
+    )
+
+
+# ==================================================
+# FILE-AWARE DIFF CHUNKING
+# ==================================================
+
+def split_diff_into_chunks(
+    diff: str,
+    max_chars: int = MAX_DIFF_CHARS,
+) -> list[str]:
+    """
+    Split a unified diff into chunks without dropping files.
+
+    File headers and hunk headers are preserved.
+    Large hunks are split by lines while maintaining
+    their original unified-diff line numbers.
+    """
+
+    if not diff.strip():
+        return []
+
+    sections = re.split(
+        r"(?=^diff --git )",
+        diff,
+        flags=re.MULTILINE,
+    )
+
+    chunks = []
+    current_chunk = ""
+
+    for section in sections:
+
+        if not section.strip():
+            continue
+
+        if len(section) <= max_chars:
+
+            if (
+                current_chunk
+                and len(current_chunk) + len(section) > max_chars
+            ):
+                chunks.append(current_chunk)
+                current_chunk = section
+            else:
+                current_chunk += section
+
+            continue
+
+        if current_chunk:
+            chunks.append(current_chunk)
+            current_chunk = ""
+
+        lines = section.splitlines(keepends=True)
+
+        file_header = []
+        hunks = []
+        current_hunk = []
+
+        for line in lines:
+
+            if line.startswith("@@"):
+
+                if current_hunk:
+                    hunks.append(current_hunk)
+
+                current_hunk = [line]
+
+            elif current_hunk:
+                current_hunk.append(line)
+
+            else:
+                file_header.append(line)
+
+        if current_hunk:
+            hunks.append(current_hunk)
+
+        prefix = "".join(file_header)
+
+        for hunk in hunks:
+
+            hunk_header = hunk[0]
+            hunk_lines = hunk[1:]
+
+            match = re.search(
+                r"@@ -(\d+)(?:,(\d+))? "
+                r"\+(\d+)(?:,(\d+))? @@",
+                hunk_header,
+            )
+
+            if not match:
+                complete_hunk = hunk_header + "".join(hunk_lines)
+                candidate = prefix + complete_hunk
+
+                if current_chunk and (
+                    len(current_chunk) + len(candidate) > max_chars
+                ):
+                    chunks.append(current_chunk)
+                    current_chunk = ""
+
+                current_chunk += candidate
+                continue
+
+            old_start = int(match.group(1))
+            old_count = int(match.group(2) or 1)
+            new_start = int(match.group(3))
+            new_count = int(match.group(4) or 1)
+
+            old_line = old_start
+            new_line = new_start
+
+            segment = []
+            segment_old_count = 0
+            segment_new_count = 0
+            segment_old_start = old_line
+            segment_new_start = new_line
+
+            def flush_segment():
+                nonlocal segment
+                nonlocal segment_old_count
+                nonlocal segment_new_count
+                nonlocal segment_old_start
+                nonlocal segment_new_start
+                nonlocal current_chunk
+
+                if not segment:
+                    return
+
+                new_header = (
+                    f"@@ -{segment_old_start},{segment_old_count} "
+                    f"+{segment_new_start},{segment_new_count} @@\n"
+                )
+
+                candidate = prefix + new_header + "".join(segment)
+
+                if (
+                    current_chunk
+                    and len(current_chunk) + len(candidate) > max_chars
+                ):
+                    chunks.append(current_chunk)
+                    current_chunk = ""
+
+                if (
+                    not current_chunk
+                    and len(candidate) > max_chars
+                ):
+                    print(
+                        "[DIFF CHUNK] Oversized individual diff section: "
+                        f"{len(candidate)} characters",
+                        flush=True,
+                    )
+
+                current_chunk += candidate
+
+                segment = []
+                segment_old_count = 0
+                segment_new_count = 0
+                segment_old_start = old_line
+                segment_new_start = new_line
+
+            for line in hunk_lines:
+
+                if line.startswith("\\"):
+                    segment.append(line)
+                    continue
+
+                if line.startswith("+"):
+                    segment.append(line)
+                    segment_new_count += 1
+                    new_line += 1
+
+                elif line.startswith("-"):
+                    segment.append(line)
+                    segment_old_count += 1
+                    old_line += 1
+
+                else:
+                    segment.append(line)
+                    segment_old_count += 1
+                    segment_new_count += 1
+                    old_line += 1
+                    new_line += 1
+
+                if (
+                    len(prefix)
+                    + len("".join(segment))
+                    > max_chars
+                ):
+                    last_line = segment.pop()
+
+                    if last_line.startswith("+"):
+                        segment_new_count -= 1
+                        new_line -= 1
+
+                    elif last_line.startswith("-"):
+                        segment_old_count -= 1
+                        old_line -= 1
+
+                    elif not last_line.startswith("\\"):
+                        segment_old_count -= 1
+                        segment_new_count -= 1
+                        old_line -= 1
+                        new_line -= 1
+
+                    flush_segment()
+
+                    segment_old_start = old_line
+                    segment_new_start = new_line
+
+                    segment.append(last_line)
+
+                    if last_line.startswith("+"):
+                        segment_new_count += 1
+                        new_line += 1
+
+                    elif last_line.startswith("-"):
+                        segment_old_count += 1
+                        old_line += 1
+
+                    elif not last_line.startswith("\\"):
+                        segment_old_count += 1
+                        segment_new_count += 1
+                        old_line += 1
+                        new_line += 1
+
+            flush_segment()
+
+            # Keep original counts available for diagnostics.
+            _ = old_count, new_count
+
+    if current_chunk:
+        chunks.append(current_chunk)
+
+    print(
+        f"[DIFF CHUNK] Original: {len(diff)} characters, "
+        f"chunks: {len(chunks)}, "
+        f"total chunk characters: "
+        f"{sum(len(chunk) for chunk in chunks)}",
+        flush=True,
+    )
+
+    return chunks
+
+
+# ==================================================
+# JSON RESPONSE PARSER
+# ==================================================
+
+def parse_json_response(raw: str) -> list:
+
+    if not raw or not raw.strip():
+        raise ValueError("AI returned an empty response")
+
+    raw = raw.strip()
+
+    raw = re.sub(
+        r"^```(?:json)?\s*",
+        "",
+        raw,
+        flags=re.IGNORECASE,
+    )
+
+    raw = re.sub(
+        r"\s*```$",
+        "",
+        raw,
+    ).strip()
+
+    result = None
+
+    try:
+        result = json.loads(raw)
+
+    except json.JSONDecodeError:
+
+        start = raw.find("{")
+        end = raw.rfind("}")
+
+        if start != -1 and end > start:
+
+            try:
+                result = json.loads(raw[start:end + 1])
+
+            except json.JSONDecodeError:
+                result = None
+
+        if result is None:
+
+            start = raw.find("[")
+            end = raw.rfind("]")
+
+            if start != -1 and end > start:
+
+                try:
+                    result = json.loads(raw[start:end + 1])
+
+                except json.JSONDecodeError:
+                    result = None
+
+    if isinstance(result, dict):
+        result = result.get("findings")
+
+    if not isinstance(result, list):
+
+        print(
+            "[JSON ERROR] Response preview:",
+            repr(raw[:1000]),
+            flush=True,
+        )
+
+        raise ValueError(
+            "AI response must contain a findings array"
+        )
+
+    validated = []
+
+    for item in result:
+
+        if not isinstance(item, dict):
+            continue
+
+        file_path = item.get("file")
+        message = item.get("message")
+
+        severity = str(
+            item.get("severity", "info")
+        ).lower()
+
+        if not isinstance(file_path, str):
+            continue
+
+        if not isinstance(message, str):
+            continue
+
+        if not file_path.strip() or not message.strip():
+            continue
+
+        if severity not in ("info", "warning", "error"):
+            continue
+
+        try:
+            line = int(item.get("line"))
+
+        except (ValueError, TypeError):
+            continue
+
+        if line < 1:
+            continue
+
+        validated.append({
+            "file": file_path.strip(),
+            "line": line,
+            "severity": severity,
+            "message": message.strip(),
+        })
+
+    return validated
+
+
+# ==================================================
+# FINDING VALIDATION
+# ==================================================
 
 def validate_findings(
     findings: list,
     changed_lines: dict,
 ) -> list:
-    """
-    Accept findings only when their file and line point to
-    an actual added or modified line in the diff.
-    """
 
     validated = []
 
@@ -200,14 +593,14 @@ def validate_findings(
     return validated
 
 
-# --------------------------------------------------
-# FINDING MERGER
-# --------------------------------------------------
+# ==================================================
+# FINDING DEDUPLICATION
+# ==================================================
 
-def merge_findings(existing: list, incoming: list) -> list:
-    """
-    Deduplicate findings across agents.
-    """
+def merge_findings(
+    existing: list,
+    incoming: list,
+) -> list:
 
     merged = []
     seen = set()
@@ -235,101 +628,15 @@ def merge_findings(existing: list, incoming: list) -> list:
     return merged
 
 
-# --------------------------------------------------
-# JSON RESPONSE PARSER
-# --------------------------------------------------
-
-def parse_json_response(raw: str) -> list:
-
-    if not raw or not raw.strip():
-        raise ValueError("AI returned an empty response")
-
-    raw = raw.strip()
-
-    match = re.search(
-        r"```(?:json)?\s*([\s\S]*?)```",
-        raw,
-        re.IGNORECASE,
-    )
-
-    if match:
-        raw = match.group(1).strip()
-
-    try:
-        result = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise ValueError("AI returned invalid JSON") from exc
-
-    if not isinstance(result, list):
-        raise ValueError("AI response must be a JSON array")
-
-    validated = []
-
-    for item in result:
-
-        if not isinstance(item, dict):
-            continue
-
-        severity = str(
-            item.get("severity", "info")
-        ).lower()
-
-        message = item.get("message")
-        file_path = item.get("file")
-        line = item.get("line")
-
-        if severity not in ("info", "warning", "error"):
-            continue
-
-        if not isinstance(message, str) or not message.strip():
-            continue
-
-        if not isinstance(file_path, str) or not file_path.strip():
-            continue
-
-        try:
-            line = int(line)
-        except (ValueError, TypeError):
-            continue
-
-        if line < 1:
-            continue
-
-        # Ignore the known Ollama placeholder-key false positive.
-        lower_message = message.lower()
-
-        if (
-            "ollama" in lower_message
-            and any(
-                word in lower_message
-                for word in (
-                    "hardcoded secret",
-                    "api key",
-                    "credential",
-                )
-            )
-        ):
-            continue
-
-        validated.append({
-            "file": file_path.strip(),
-            "line": line,
-            "severity": severity,
-            "message": message.strip(),
-        })
-
-    return validated
-
-
-# --------------------------------------------------
-# DETERMINISTIC SQL INJECTION DETECTION
-# --------------------------------------------------
+# ==================================================
+# SQL INJECTION HEURISTIC
+# ==================================================
 
 def detect_sql_injection(diff: str) -> list:
     """
-    Detect simple SQL string concatenation patterns on added
-    Python lines. This is a targeted heuristic, not a full
-    taint-analysis engine.
+    Targeted heuristic for SQL string concatenation.
+
+    This is not a complete taint-analysis engine.
     """
 
     findings = []
@@ -380,9 +687,9 @@ def detect_sql_injection(diff: str) -> list:
     return findings
 
 
-# --------------------------------------------------
+# ==================================================
 # LANGGRAPH STATE
-# --------------------------------------------------
+# ==================================================
 
 class GraphState(TypedDict):
     diff: str
@@ -390,9 +697,9 @@ class GraphState(TypedDict):
     findings: list[dict]
 
 
-# --------------------------------------------------
+# ==================================================
 # AGENT NODE FACTORY
-# --------------------------------------------------
+# ==================================================
 
 def make_node(
     agent_name: str,
@@ -402,6 +709,7 @@ def make_node(
     def node(state: GraphState) -> dict:
 
         diff = state["diff"]
+
         changed_lines = extract_changed_lines(diff)
 
         prompt = (
@@ -410,68 +718,129 @@ def make_node(
             else get_prompt
         )
 
+        diff_chunks = split_diff_into_chunks(
+            diff,
+            MAX_DIFF_CHARS,
+        )
+
+        if not diff_chunks:
+            return {
+                "findings": state.get("findings", [])
+            }
+
         print(
-            f"[{agent_name}] Starting Ollama request. "
-            f"Diff length: {len(diff)} characters",
+            f"[{agent_name}] Starting review. "
+            f"Total diff: {len(diff)} characters. "
+            f"Chunks: {len(diff_chunks)}",
             flush=True,
         )
 
-        response = client.chat.completions.create(
-            model=MODEL,
-            messages=[
-                {
-                    "role": "system",
-                    "content": prompt,
-                },
-                {
-                    "role": "user",
-                    "content": (
-                        "Analyze the following unified git diff. "
-                        "Only report issues on added or modified lines. "
-                        "Use the exact new-file line numbers. "
-                        "Do not infer missing code from the diff. "
-                        "Return only valid JSON.\n\n"
-                        + diff
-                    ),
-                },
-            ],
-            temperature=0.1,
-            max_tokens=1200,
-        )
+        all_findings = []
 
-        raw = response.choices[0].message.content or ""
+        for chunk_index, review_diff in enumerate(
+            diff_chunks,
+            start=1,
+        ):
 
-        # Diagnostic information for Ollama response debugging.
-        print(
-            f"[{agent_name}] finish_reason="
-            f"{response.choices[0].finish_reason}, "
-            f"response_length={len(raw)}",
-            flush=True,
-        )
+            print(
+                f"[{agent_name}] Reviewing chunk "
+                f"{chunk_index}/{len(diff_chunks)} "
+                f"({len(review_diff)} characters)",
+                flush=True,
+            )
 
-        items = parse_json_response(raw)
+            items = None
 
-        findings = []
+            for attempt in range(2):
 
-        for item in items:
-            finding = item.copy()
-            finding["agent"] = agent_name
-            findings.append(finding)
+                try:
 
-        # Apply strict changed-file and changed-line validation.
+                    response = client.chat.completions.create(
+                        model=MODEL,
+                        messages=[
+                            {
+                                "role": "system",
+                                "content": prompt,
+                            },
+                            {
+                                "role": "user",
+                                "content": (
+                                    "Review the following unified git diff. "
+                                    "Only report genuine defects on added "
+                                    "or modified lines. Use exact new-file "
+                                    "line numbers. Return the required "
+                                    "JSON object only.\n\n"
+                                    + review_diff
+                                ),
+                            },
+                        ],
+                        temperature=0,
+                        max_tokens=1200,
+                        response_format={
+                            "type": "json_object"
+                        },
+                    )
+
+                    raw = (
+                        response.choices[0].message.content or ""
+                    )
+
+                    print(
+                        f"[{agent_name}] Chunk {chunk_index}, "
+                        f"attempt {attempt + 1}: "
+                        f"finish_reason="
+                        f"{response.choices[0].finish_reason}, "
+                        f"response_length={len(raw)}, "
+                        f"preview={raw[:200]!r}",
+                        flush=True,
+                    )
+
+                    items = parse_json_response(raw)
+                    break
+
+                except Exception as exc:
+
+                    print(
+                        f"[{agent_name}] Chunk {chunk_index}, "
+                        f"attempt {attempt + 1} failed: "
+                        f"{type(exc).__name__}: {exc}",
+                        flush=True,
+                    )
+
+                    if attempt == 1:
+                        raise
+
+                    print(
+                        f"[{agent_name}] Retrying Ollama request...",
+                        flush=True,
+                    )
+
+            for item in items:
+
+                finding = item.copy()
+                finding["agent"] = agent_name
+
+                all_findings.append(finding)
+
         findings = validate_findings(
-            findings,
+            all_findings,
             changed_lines,
         )
 
-        # Add deterministic security findings.
         if agent_name == "security":
+
             findings.extend(
                 detect_sql_injection(diff)
             )
 
+        findings = merge_findings(
+            [],
+            findings,
+        )
+
         print(
-            f"[{agent_name}] Validated findings: {len(findings)}",
+            f"[{agent_name}] Validated findings: "
+            f"{len(findings)}",
             flush=True,
         )
 
@@ -485,9 +854,9 @@ def make_node(
     return node
 
 
-# --------------------------------------------------
+# ==================================================
 # STYLE AGENT PROMPT
-# --------------------------------------------------
+# ==================================================
 
 def _style_prompt(state: GraphState) -> str:
 
@@ -498,24 +867,26 @@ def _style_prompt(state: GraphState) -> str:
     )
 
     return (
-        "You are a careful Python and software code style reviewer. "
+        "You are a careful software code style reviewer. "
         + COMMON_RULES
-        + " Focus on meaningful readability, naming, formatting, "
-        "and consistency problems. "
-        "Do not report subjective preferences as errors. "
-        "Do not report missing docstrings unless they materially "
-        "affect maintainability or violate a known project convention. "
-        "Never recommend f-strings or string concatenation for SQL "
-        "queries containing user-controlled values. "
-        "Parameterized SQL is safer. "
-        "SQL injection is a security issue, not a style issue. "
-        f"\nCommon team patterns:\n{patterns_str}"
+        + """
+Focus on meaningful:
+- Readability problems
+- Naming problems
+- Formatting inconsistencies
+- Maintainability problems
+
+Do not report subjective preferences as errors.
+Do not report generic suggestions as defects.
+SQL injection is a security issue, not a style issue.
+"""
+        + f"\nCommon team patterns:\n{patterns_str}"
     )
 
 
-# --------------------------------------------------
+# ==================================================
 # BUILD SEQUENTIAL LANGGRAPH
-# --------------------------------------------------
+# ==================================================
 
 def build_graph():
 
@@ -553,11 +924,25 @@ def build_graph():
         ),
     )
 
-    # Sequential execution avoids parallel Ollama requests.
-    builder.add_edge("static_analysis", "security")
-    builder.add_edge("security", "style")
-    builder.add_edge("style", "architecture")
-    builder.add_edge("architecture", END)
+    builder.add_edge(
+        "static_analysis",
+        "security",
+    )
+
+    builder.add_edge(
+        "security",
+        "style",
+    )
+
+    builder.add_edge(
+        "style",
+        "architecture",
+    )
+
+    builder.add_edge(
+        "architecture",
+        END,
+    )
 
     builder.set_entry_point("static_analysis")
 
