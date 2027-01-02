@@ -410,6 +410,12 @@ def make_node(
             else get_prompt
         )
 
+        print(
+            f"[{agent_name}] Starting Ollama request. "
+            f"Diff length: {len(diff)} characters",
+            flush=True,
+        )
+
         response = client.chat.completions.create(
             model=MODEL,
             messages=[
@@ -430,9 +436,18 @@ def make_node(
                 },
             ],
             temperature=0.1,
+            max_tokens=1200,
         )
 
         raw = response.choices[0].message.content or ""
+
+        # Diagnostic information for Ollama response debugging.
+        print(
+            f"[{agent_name}] finish_reason="
+            f"{response.choices[0].finish_reason}, "
+            f"response_length={len(raw)}",
+            flush=True,
+        )
 
         items = parse_json_response(raw)
 
@@ -454,6 +469,11 @@ def make_node(
             findings.extend(
                 detect_sql_injection(diff)
             )
+
+        print(
+            f"[{agent_name}] Validated findings: {len(findings)}",
+            flush=True,
+        )
 
         return {
             "findings": merge_findings(
